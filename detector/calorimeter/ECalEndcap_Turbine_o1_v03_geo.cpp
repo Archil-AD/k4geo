@@ -1,7 +1,10 @@
 #include "DD4hep/DetFactoryHelper.h"
 #include "DD4hep/Printout.h"
+#include "DDRec/MaterialManager.h"
+#include "DDRec/Vector3D.h"
 #include "TMatrixT.h"
 #include "XML/Utilities.h"
+#include "detectorSegmentations/FCCSWEndcapTurbine_k4geo.h"
 #include <DDRec/DetectorData.h>
 
 namespace det {
@@ -910,8 +913,7 @@ namespace ECalEndcap_Turbine_o1_v03 {
     caloDetElem.setPlacement(envelopePhysVol);
     envelopePhysVol.addPhysVolID("system", idDet);
 
-    // Create dummy caloData object for PandoraPFA
-    // FIXME: fill calo and layer data information
+    // Create caloData object for PandoraPFA
     auto caloData = new dd4hep::rec::LayeredCalorimeterData;
     caloData->layoutType = dd4hep::rec::LayeredCalorimeterData::EndcapLayout;
     caloDetElem.addExtension<dd4hep::rec::LayeredCalorimeterData>(caloData);
@@ -921,6 +923,111 @@ namespace ECalEndcap_Turbine_o1_v03 {
     caloData->extent[1] = dim.rmax1();
     caloData->extent[2] = dim.z_offset() - dim.dz();
     caloData->extent[3] = dim.z_offset() + dim.dz();
+
+    // Longitudinal layers for PandoraPFA.
+    // The blades are inclined, so the readout "layer" field is not a longitudinal index. The segmentation bins
+    // every wheel in |z| (field "z"), and these z bins are used as the Pandora layers. They are common to all
+    // wheels: z bin iZ spans |z| = offsetZ + iZ * gridSizeZ ... offsetZ + (iZ + 1) * gridSizeZ, and the cell
+    // position is at the bin centre (FCCSWEndcapTurbine_k4geo::getGlobalZ), so distance + inner_thickness is
+    // the cell centre, as LCPseudoLayerPlugin expects. The hit creator must use the "z" field as the layer index.
+    // Since the blades are inclined, the material in a z bin depends on (rho, phi): the radiation and interaction
+    // lengths are averaged over straight lines along z, sampled in rho over the active part of each wheel and in
+    // phi over one module, weighted by rho (i.e. by area). The cell sizes are area-weighted averages as well:
+    // cellSize0 is the rho grid size, cellSize1 the module width in phi.
+    dd4hep::Segmentation segHandle = aSensDet.readout().segmentation();
+    const auto* seg = dynamic_cast<const dd4hep::DDSegmentation::FCCSWEndcapTurbine_k4geo*>(segHandle.segmentation());
+    if (!seg) {
+      dd4hep::printout(dd4hep::ERROR, "ECalEndcap_Turbine_o1_v03",
+                       "Segmentation is not FCCSWEndcapTurbine_k4geo: layer information for PandoraPFA not filled");
+    } else {
+      const int nWheelsSeg = seg->numWheels();
+      bool commonZBinning = true;
+      for (int iWheel = 1; iWheel < nWheelsSeg; iWheel++) {
+        if (seg->numCellsZ(iWheel) != seg->numCellsZ(0) ||
+            std::fabs(seg->gridSizeZ(iWheel) - seg->gridSizeZ(0)) > 1e-6 * dd4hep::mm ||
+            std::fabs(seg->offsetZ(iWheel) - seg->offsetZ(0)) > 1e-6 * dd4hep::mm)
+          commonZBinning = false;
+      }
+      if (!commonZBinning) {
+        dd4hep::printout(dd4hep::ERROR, "ECalEndcap_Turbine_o1_v03",
+                         "The z binning differs between wheels: layer information for PandoraPFA not filled");
+      } else {
+        const int nZLayers = seg->numCellsZ(0);
+        const double dzLayer = seg->gridSizeZ(0);
+        const double zFirst = seg->offsetZ(0);
+        const unsigned nRhoSamples = 6, nPhiSamples = 8;
+
+        // sampling points (rho, phi, weight) and area-weighted cell sizes
+        struct Sample {
+          double rho, phi, weight;
+        };
+        std::vector<Sample> samples;
+        double sumWeight = 0., sumCellSize0 = 0., sumCellSize1 = 0.;
+        for (int iWheel = 0; iWheel < nWheelsSeg; iWheel++) {
+          const double rhoMin = seg->offsetRho(iWheel);
+          const double rhoSpan = seg->numCellsRho(iWheel) * seg->gridSizeRho(iWheel);
+          const double dPhiModule = 2. * M_PI / seg->nModules(iWheel);
+          for (unsigned iRho = 0; iRho < nRhoSamples; iRho++) {
+            const double rho = rhoMin + (iRho + 0.5) * rhoSpan / nRhoSamples;
+            const double weight = rho * rhoSpan / nRhoSamples;
+            for (unsigned iPhi = 0; iPhi < nPhiSamples; iPhi++)
+              samples.push_back({rho, (iPhi + 0.5) * dPhiModule / nPhiSamples, weight / nPhiSamples});
+            sumWeight += weight;
+            sumCellSize0 += weight * seg->gridSizeRho(iWheel);
+            sumCellSize1 += weight * rho * dPhiModule;
+          }
+        }
+
+        // MaterialManager navigates the world geometry, so the lines are given in global coordinates; the
+        // positive-z endcap is placed without rotation, so phi is the same as in the segmentation
+        dd4hep::rec::MaterialManager matMgr(aLcdd.worldVolume());
+        for (int iZ = 0; iZ < nZLayers; iZ++) {
+          const double zLow = zFirst + iZ * dzLayer;
+          const double zHigh = zLow + dzLayer;
+          double sumX0 = 0., sumLambda = 0., sumSensitive = 0., sumAbsorber = 0.;
+          for (const auto& s : samples) {
+            const double x = s.rho * std::cos(s.phi), y = s.rho * std::sin(s.phi);
+            const dd4hep::rec::MaterialVec& materials =
+                matMgr.materialsBetween(dd4hep::rec::Vector3D(x, y, zLow), dd4hep::rec::Vector3D(x, y, zHigh));
+            for (const auto& [material, length] : materials) {
+              sumX0 += s.weight * length / material.radLength();
+              sumLambda += s.weight * length / material.intLength();
+              const std::string name(material.name());
+              if (name.find("LAr") != std::string::npos)
+                sumSensitive += s.weight * length;
+              else if (name != "Air" && name != "Vacuum")
+                sumAbsorber += s.weight * length;
+            }
+          }
+          const double nRadiationLengths = sumX0 / sumWeight;
+          const double nInteractionLengths = sumLambda / sumWeight;
+
+          dd4hep::rec::LayeredCalorimeterData::Layer caloLayer;
+          caloLayer.distance = zFirst + iZ * dzLayer; // |z| of the front face of the z bin
+          caloLayer.inner_thickness = dzLayer / 2.;
+          caloLayer.outer_thickness = dzLayer / 2.;
+          // As for the HCal endcap pseudo-layers (HCalThreePartsEndcap_o1_v02), the whole z bin is used, so that
+          // the Pandora cell thickness is the bin depth; the LAr and absorber path lengths are kept for reference.
+          caloLayer.sensitive_thickness = dzLayer;
+          caloLayer.absorberThickness = sumAbsorber / sumWeight;
+          caloLayer.inner_nRadiationLengths = nRadiationLengths / 2.;
+          caloLayer.outer_nRadiationLengths = nRadiationLengths / 2.;
+          caloLayer.inner_nInteractionLengths = nInteractionLengths / 2.;
+          caloLayer.outer_nInteractionLengths = nInteractionLengths / 2.;
+          caloLayer.cellSize0 = sumCellSize0 / sumWeight;
+          caloLayer.cellSize1 = sumCellSize1 / sumWeight;
+          caloData->layers.push_back(caloLayer);
+
+          dd4hep::printout(dd4hep::INFO, "ECalEndcap_Turbine_o1_v03",
+                           "Pandora layer %d: |z| %.2f - %.2f cm, X0 %.3f, lambda %.4f, LAr %.2f cm, absorber %.2f cm, "
+                           "cell size %.2f x %.2f cm",
+                           iZ, zLow / dd4hep::cm, zHigh / dd4hep::cm,
+                           nRadiationLengths, nInteractionLengths, sumSensitive / sumWeight / dd4hep::cm,
+                           caloLayer.absorberThickness / dd4hep::cm, caloLayer.cellSize0 / dd4hep::cm,
+                           caloLayer.cellSize1 / dd4hep::cm);
+        }
+      }
+    }
 
     // Set type flags
     dd4hep::xml::setDetectorTypeFlag(xmlDetElem, caloDetElem);

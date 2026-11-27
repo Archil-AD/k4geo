@@ -5,6 +5,8 @@
 // #include "detectorSegmentations/GridTheta_k4geo.h"
 #include "DDSegmentation/Segmentation.h"
 #include "TVector3.h"
+#include <cmath>
+#include <vector>
 
 /** FCCSWEndcapTurbine_k4geo
  *
@@ -161,6 +163,20 @@ namespace DDSegmentation {
      * @param[in] iWheel wheel identifier
      */
     inline int nModules(int iWheel) const { return m_nUnitCells[iWheel] / m_mergedModules[iWheel]; }
+
+    /** Returns a std::vector<double> of the cellDimensions of the given cell ID as required by PandoraPFA.
+     *  The Pandora layers of the turbine endcap are the readout bins in |z| (see ECalEndcap_Turbine_o1_v03), so the
+     *  two cell sizes are the transverse ones:
+     *  cellSize0: cell size in the radial direction (rho grid size of the wheel)
+     *  cellSize1: cell size in phi, the chord of one (merged) module at the cell centre radius
+     *  @param[in] cID
+     *  return a std::vector of size 2 with the cellDimensions of the given cell ID (cellSize0, cellSize1)
+     */
+    virtual std::vector<double> cellDimensions(const CellID& cID) const override {
+      const int iWheel = decoder()->get(cID, m_wheelIndex);
+      const double rho = getGlobalRho(cID);
+      return {m_gridSizeRho[iWheel], 2. * rho * std::sin(M_PI / nModules(iWheel))};
+    }
     /** return the expected value of the layer index
      * @param[in] iWheel wheel identifier
      * @param[in] iRho rho readout cell identifier
